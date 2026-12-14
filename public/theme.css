@@ -13,3 +13,24 @@ select,input,textarea{border-color:#d9cde1;border-radius:12px;color:#28133a;acce
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*,*:before,*:after{transition:none!important;animation:none!important}}
 /* Keep text and surfaces consistent in the dense data and automation views. */
 .metric-detail,.bar-heading,.brand-table,.cart-title,.cart-amount,.event-title,.event-description,.card-footer-note,.chart-data,.hub-filters,.cdc-table,.subscription-choice,.saved-label,.wf-panel-help,.wf-palette-note,.wf-workflow-picker>label,.wf-node-summary,.wf-canvas-footer,.wf-title input,.wf-field,.wf-field-hint{color:#665573}.brand-table thead,.card-footer-note,.chart-data,.wf-alias-row,.wf-connection-details{background:#fcf9fe}.logo-mark i:nth-child(1){background:#ddcaff}.logo-mark i:nth-child(2){background:#b18af5}.logo-mark i:nth-child(3){background:#9164d3}.subscription-choice input{accent-color:#7f53f9}.wf-palette-block{border-color:#e5d8ef}.wf-event-choice:has(input:checked){background:#f2eafa;border-color:#b99ad9}.wf-workflow-picker>label,.saved-label{color:#75647f}.chart-key{color:#75647f}.event-type-icon{background:#f2eafa;color:#7f53b7}
+
+.quote-pipeline { margin: 20px 0; padding: 24px; overflow-wrap: anywhere }
+.quote-pipeline .card-heading { align-items: center; gap: 12px; flex-wrap: wrap }
+.quote-pipeline .card-heading strong { color: #305e57 }
+.quote-pipeline .card-heading:nth-child(3) { border-top: 1px solid #dae3df; padding-top: 22px; margin-top: 22px }
+.quote-row { display: grid; grid-template-columns: 1fr 1fr 1fr auto; align-items: center; gap: 16px; padding: 14px 0; font-size: 14px; border-top: 1px solid #e6ecea }
+.quote-row small, .quote-empty { display: block; margin-top: 5px; color: #566d68; font-size: 13px }
+.quote-row details { grid-column: 1/-1; color: #305e57 }
+.quote-row summary { cursor: pointer }
+#quoteFields:not([hidden]) { display: grid; gap: 14px; min-width: 0 }
+#quoteFields select { max-width: 100% }
+@media(max-width:760px){.quote-row{grid-template-columns:1fr 1fr}}
+#quickRequest, #quoteStages { display:flex; gap:10px; flex-wrap:wrap }
+#quickRequest select { border:1px solid #ccdcd5; border-radius:12px; padding:9px; color:inherit; background:white; max-width:100% }
+#quoteStages { margin:20px 0 }
+#quoteStages div { flex:1 1 190px; background:#edf5f1; color:#24554b; padding:16px; border-radius:14px; font-size:14px }
+#quoteStages div:last-child { background:#23594e; color:white }
+#quoteStages strong { font-size:28px; margin-right:6px }
+#quoteStages small { display:block; font-size:14px; margin-top:5px }
+.quote-pipeline h3 { font-size:16px; margin:24px 0 10px }
+@media(min-width:950px){.quote-row{grid-template-columns:1.4fr 1fr 1.2fr auto 155px}}

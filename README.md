@@ -7,9 +7,9 @@ The codebase provides a prototype with four connected features in one applicatio
 - **Commerce hub** (`/`): live charts and portfolio metrics from the source/table channels you subscribe to.
 - **Event hub** (`/event-hub`): the complete accepted CDC event journal, with source system, receipt/event timestamps, filters, pagination, and before/after inspection.
 - **Event simulator** (`/simulator`): select a system of record, table, brand and record change; preview the CDC envelope, then publish it to the hub.
-- **Workflow automation** (`/workflows`): drag and connect trigger, condition, HTTP Get, Update CRM and email blocks; save flows, test them, inspect runs and enable event/schedule automation.
+- **Workflow automation** (`/workflows`): drag and connect trigger, condition, scheduled Get Quotes, Update CRM and email blocks; save flows, test them, inspect runs and enable event/schedule automation.
 
-The included ERP and e-commerce systems, brands and source data are fictional. CDC messages simulate database changes; no real database connector or commerce store is connected.
+The included ERP, CPQ and e-commerce systems, brands and source data are fictional. CDC messages simulate database changes; no real database connector or commerce store is connected.
 
 ## Run
 
@@ -49,7 +49,7 @@ Event simulator → Event hub ingestion → SQLite CDC journal/current source re
 
 A preview never publishes data. Publishing validates the record change, commits it, and only then notifies hub and commerce subscribers over Server-Sent Events. Reconnect supplies an authoritative current snapshot instead of applying deltas twice.
 
-Default subscriptions are **ERP / Orders: on**, **E-commerce / Carts: on**, and **E-commerce / Orders: off**. Change these in the commerce hub and save. Settings apply to this shared demo workspace and every open browser window; they are not per-user preferences. Changes rebuild metrics from retained source history immediately. The hub retains all accepted events regardless of subscription settings. Turning every channel off produces empty commerce metrics without deleting hub data.
+Default subscriptions are **CPQ and E-commerce / Quote requests: on**, **ERP / Quotes: on**, **ERP / Orders: on**, **E-commerce / Carts: on**, and **E-commerce / Orders: off**. Change these in the commerce hub and save. Settings apply to this shared demo workspace and every open browser window; they are not per-user preferences. Changes rebuild metrics from retained source history immediately. The hub retains all accepted events regardless of subscription settings. Turning every channel off produces empty commerce metrics without deleting hub data.
 
 Current records are keyed by source, table, brand and record ID. If subscribed sources contain the same brand/table/record ID, the latest event timestamp wins (receipt sequence breaks ties), including deletions. Unsubscribing that source can reveal an older record from another enabled source. Use distinct IDs for unrelated records; this demo does not reconcile source-specific identifiers automatically.
 
@@ -78,7 +78,7 @@ An in-process event bus keeps this a small single-process MVP. It is not a manag
 
 The hub adds `receivedAt`, receipt `sequence`, and `source` metadata. Operations are `c` create (`before: null`), `u` update (both record images), and `d` delete (`after: null`). This is a CDC-style envelope, not a claim of compatibility with a specific vendor's full schema.
 
-- **ERP** supports `orders`; **E-commerce platform** supports `orders` and `carts`.
+- **CPQ** supports `quote_requests`, **ERP** supports `orders` and `quotes`; **E-commerce platform** supports `orders`, `quote_requests` and `carts`.
 - Orders contain `orderId`, integer `amountCents`, `currency: "EUR"`, `status` (`placed` or `cancelled`), `placedAt`, and optional linked `cartId`.
 - Carts contain `cartId`, integer `amountCents`, `currency: "EUR"`, `status` (`active`, `abandoned`, `converted`), `abandonedAt` and `nudgedAt` (nullable ISO timestamps).
 - Updates and deletes require the current source record as their before image. Stale or conflicting previews fail with HTTP 409; refresh the selection and preview again.
@@ -94,7 +94,7 @@ POST/PUT requests require `Content-Type: application/json`.
 | --- | --- | --- |
 | GET | `/api/health` | Readiness and schema version |
 | GET | `/api/catalog` | Brands, systems, tables and subscription choices |
-| GET / PUT | `/api/subscriptions` | Read/save all three `{ systemId, table, enabled }` rules in `{ subscriptions: [...] }` |
+| GET / PUT | `/api/subscriptions` | Read/save all five `{ systemId, table, enabled }` rules in `{ subscriptions: [...] }` |
 | GET | `/api/dashboard?brandId=all` | Subscribed commerce snapshot |
 | GET | `/api/stream?brandId=all` | Live commerce SSE `snapshot` events |
 | GET | `/api/hub/events` | Full accepted history; filters `systemId`, `table`, `op`, `brandId`, `limit` (1–100), `offset` |
@@ -135,3 +135,17 @@ credentials, user-authored workflow names, and email content stay intact.
 
 `public/theme.css` applies the Konnect-inspired aubergine, blush, and lilac theme
 across the dashboard, event journal, simulator, and workflow editor.
+
+## Quotes and approval requests
+
+Publish CDC envelopes to `POST /api/hub/events`. The simulator previews the same envelopes. Use string customer IDs from `GET /api/customers` and integer EUR cents. Customer events supply the latest name for each ID. IDs 123 and 124 have demo defaults.
+
+In **Quotes**, choose CPQ or e-commerce and select **Simulate quote request**. The shortcut uses the selected brand (the first brand for All brands), customer 123 and €149. Use the event simulator for custom amounts, customers or existing active carts. Select **Approve** and then **Convert to order** to create the ERP records. Each action publishes its changes together.
+
+- Requests use `table=quote_requests`, `origin` equal to `systemId` (either `cpq` or `ecommerce`), `requestId`, `cpqReference`, `customerId`, `amountCents`, `currency=EUR` and status `manager_pending`, `sales_pending`, `approved` or `rejected`. CPQ requests omit the cart. E-commerce requires `pricingValidated=true` and an active same-brand `cartId`. The shortcut creates this cart.
+- ERP quotes include `quoteId`, `cpqReference`, `customerId`, `origin`, `amountCents`, `currency=EUR` and `status=pending_order`. Carry the request ID, origin, customer and reference through approval. E-commerce quotes require `pricingValidated=true`. Direct sales quotes use `origin=sales_agent` and a `salesAgent` name.
+- A placed order enters the quote list when its `cpqReference` matches a subscribed quote for the same brand. Direct checkouts still count toward revenue. A cart ID alone never indicates quote conversion.
+
+### Scheduled Get Quotes
+
+Get Quotes is available only with a schedule trigger. It reads current simulated ERP quote records in the hub across all subscriptions and statuses. Customer filters match the buyer, creator filters distinguish e-commerce from direct sales, and agent names match in full without regard to case. Results are available as `nodes.<id>.quotes` and `nodes.<id>.count`. No AFAS connection is required.

@@ -36,13 +36,17 @@ export function rejectCredentials(value, env = process.env) {
   visit(value);
 }
 export const SYSTEMS = [
-  { id: 'erp', name: 'ERP', tables: ['orders'] },
-  { id: 'ecommerce', name: 'E-commerce platform', tables: ['orders', 'carts'] },
+  { id: 'erp', name: 'ERP', tables: ['orders', 'quotes'] },
+  { id: 'ecommerce', name: 'E-commerce platform', tables: ['orders', 'carts', 'quote_requests'] },
+  { id: 'cpq', name: 'CPQ', tables: ['quote_requests'] },
 ];
 const DEFAULT_RULES = [
+  { systemId: 'ecommerce', table: 'quote_requests', enabled: true },
   { systemId: 'erp', table: 'orders', enabled: true },
   { systemId: 'ecommerce', table: 'orders', enabled: false },
   { systemId: 'ecommerce', table: 'carts', enabled: true },
+  { systemId: 'cpq', table: 'quote_requests', enabled: true },
+  { systemId: 'erp', table: 'quotes', enabled: true },
 ];
 export class AppError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -74,10 +78,39 @@ function money(amountCents, currency) {
 function record(table, data, time) {
   if (!object(data)) throw new AppError('CDC record images must be objects.');
   money(data.amountCents, data.currency);
+  if (table === 'quote_requests' || table === 'quotes') {
+    const { amountCents, currency, status, origin } = data;
+    if (typeof data.customerId !== 'string' || !data.customerId.trim() || data.customerId.length > 100)
+      throw new AppError('Choose a customer.');
+    const common = { cpqReference: id(data.cpqReference, 'cpqReference'), customerId: data.customerId, amountCents, currency, status };
+    if (table === 'quote_requests') {
+      if (!['manager_pending', 'sales_pending', 'approved', 'rejected'].includes(status))
+        throw new AppError('Invalid approval status.');
+      if (origin === 'cpq') {
+        if (data.cartId != null) throw new AppError('CPQ requests cannot reference a cart.');
+        return { ...common, requestId: id(data.requestId, 'requestId'), origin };
+      }
+      if (origin !== 'ecommerce' || data.pricingValidated !== true)
+        throw new AppError('Requests require e-commerce submission after CPQ pricing validation.');
+      return { ...common, requestId: id(data.requestId, 'requestId'), cartId: id(data.cartId, 'cartId'), origin, pricingValidated: true };
+    }
+    if (!['pending_order', 'converted', 'expired'].includes(status)) throw new AppError('Invalid quote status.');
+    const quote = { ...common, quoteId: id(data.quoteId, 'quoteId'), origin };
+    if (origin === 'cpq') return { ...quote, requestId: id(data.requestId, 'requestId') };
+    if (origin === 'sales_agent') {
+      if (typeof data.salesAgent !== 'string' || !data.salesAgent.trim() || data.salesAgent.length > 100 || data.requestId)
+        throw new AppError('Direct ERP quotes require a sales agent and cannot link a request.');
+      return { ...quote, salesAgent: data.salesAgent.trim() };
+    }
+    if (origin !== 'ecommerce' || data.pricingValidated !== true || data.salesAgent)
+      throw new AppError('E-commerce quotes require CPQ pricing validation and a customer creator.');
+    return { ...quote, pricingValidated: true, ...(data.requestId ? { requestId: id(data.requestId, 'requestId') } : {}) };
+  }
   if (table === 'orders') {
     if (!['placed', 'cancelled'].includes(data.status)) throw new AppError('Order status must be placed or cancelled.');
     const result = { orderId: id(data.orderId, 'orderId'), amountCents: data.amountCents, currency: 'EUR', status: data.status, placedAt: timestamp(data.placedAt ?? time, 'placedAt') };
     if (data.cartId !== undefined && data.cartId !== '') result.cartId = id(data.cartId, 'cartId');
+    if (data.cpqReference != null) result.cpqReference = id(data.cpqReference, 'cpqReference');
     return result;
   }
   if (!['active', 'abandoned', 'converted'].includes(data.status)) throw new AppError('Cart status must be active, abandoned or converted.');
@@ -85,7 +118,8 @@ function record(table, data, time) {
     abandonedAt: data.abandonedAt ? timestamp(data.abandonedAt, 'abandonedAt') : data.status === 'abandoned' ? time : null,
     nudgedAt: data.nudgedAt ? timestamp(data.nudgedAt, 'nudgedAt') : null };
 }
-const recordId = (table, data) => data[table === 'orders' ? 'orderId' : 'cartId'];
+const keys = { orders: 'orderId', carts: 'cartId', quote_requests: 'requestId', quotes: 'quoteId' };
+const recordId = (table, data) => data[keys[table]];
 function validateCDC(input) {
   if (!object(input)) throw new AppError('A CDC event object is required.');
   const systemId = input.systemId ?? input.source?.systemId;
@@ -138,14 +172,37 @@ export class CommerceStore {
         system_id TEXT NOT NULL, entity_table TEXT NOT NULL, enabled INTEGER NOT NULL,
         PRIMARY KEY (system_id, entity_table)
       );
+      CREATE INDEX IF NOT EXISTS cdc_record_history ON cdc_events(system_id,entity_table,brand_id,record_id,sequence);
       INSERT OR IGNORE INTO metadata (key,value) VALUES ('cdc_revision','0');
     `);
     for (const rule of DEFAULT_RULES) this.db.prepare('INSERT OR IGNORE INTO subscriptions VALUES (?,?,?)').run(rule.systemId, rule.table, Number(rule.enabled));
     this.migrateLegacy();
+    this.backfillQuoteReferences();
     if (seed && !this.db.prepare("SELECT value FROM metadata WHERE key='initialized'").get()) {
       if (this.db.prepare('SELECT COUNT(*) AS n FROM cdc_events').get().n) this.db.prepare("INSERT INTO metadata VALUES ('initialized','true')").run();
       else this.resetDemo();
     }
+  }
+  backfillQuoteReferences() {
+    // Upgrade current records only. The event journal retains the original source images.
+    this.transaction(() => {
+      const rows = this.db.prepare(`SELECT * FROM cdc_records WHERE entity_table IN ('quote_requests','quotes')
+        AND data_json IS NOT NULL AND json_extract(data_json,'$.cpqReference') IS NULL`).all();
+      const references = new Map();
+      for (const row of rows) {
+        const data = JSON.parse(row.data_json);
+        const key = JSON.stringify([row.brand_id, data.requestId ?? null, data.requestId ? null : data.quoteId]);
+        if (!references.has(key)) references.set(key, 'CPQ-' + randomUUID().slice(0, 8));
+        data.cpqReference = references.get(key);
+        if (row.system_id === 'cpq' || data.requestId) {
+          data.origin = 'cpq';
+          delete data.cartId;
+        }
+        const current = record(row.entity_table, data, row.occurred_at);
+        this.db.prepare('UPDATE cdc_records SET data_json=? WHERE sequence=?').run(JSON.stringify(current), row.sequence);
+      }
+      if (rows.length) this.bumpRevision();
+    });
   }
   transaction(fn) {
     const own = !this.db.isTransaction;
@@ -161,7 +218,7 @@ export class CommerceStore {
     return { subscriptions: DEFAULT_RULES.map(rule => ({ ...rule, enabled: !!rows.find(r => r.system_id === rule.systemId && r.entity_table === rule.table).enabled })) };
   }
   setSubscriptions(rules) {
-    if (!Array.isArray(rules) || rules.length !== DEFAULT_RULES.length) throw new AppError('Supply all three subscription rules.');
+    if (!Array.isArray(rules) || rules.length !== DEFAULT_RULES.length) throw new AppError('Supply all subscription rules.');
     const seen = new Set();
     for (const rule of rules) {
       if (!object(rule)) throw new AppError('Invalid subscription rule.');
@@ -178,7 +235,7 @@ export class CommerceStore {
     this.hub.emit('commerce.event', { type: 'subscriptions.changed' });
     return this.getSubscriptions();
   }
-  catalog() { return { brands: BRANDS, systems: SYSTEMS, tables: ['orders', 'carts'], ...this.getSubscriptions() }; }
+  catalog() { return { brands: BRANDS, systems: SYSTEMS, tables: ['orders', 'carts', 'quote_requests', 'quotes'], ...this.getSubscriptions() }; }
   rawRecord(systemId, table, brandId, key) {
     return this.db.prepare('SELECT * FROM cdc_records WHERE system_id=? AND entity_table=? AND brand_id=? AND record_id=?').get(systemId, table, brandId, key);
   }
@@ -189,6 +246,8 @@ export class CommerceStore {
     const data = after ?? before;
     let type;
     if (row.entity_table === 'orders') type = row.op === 'd' ? 'order.deleted' : after.status === 'cancelled' ? 'order.cancelled' : row.op === 'c' ? 'order.placed' : 'order.updated';
+    else if (['quotes', 'quote_requests'].includes(row.entity_table))
+      type = row.entity_table.slice(0, -1) + '.' + ({ c: 'created', u: 'updated', d: 'deleted' })[row.op];
     else type = row.op === 'd' ? 'cart.deleted' : after.nudgedAt && after.nudgedAt !== before?.nudgedAt ? 'cart.nudge_requested' : after.status === 'abandoned' && before?.status !== 'abandoned' ? 'cart.abandoned' : after.status === 'converted' ? 'cart.converted' : row.op === 'c' ? 'cart.created' : 'cart.updated';
     return { sequence: row.sequence, eventId: row.event_id, occurredAt: row.occurred_at, receivedAt: row.received_at,
       systemId: row.system_id, table: row.entity_table, op: row.op, brandId: row.brand_id, before, after,
@@ -235,6 +294,7 @@ export class CommerceStore {
     }
     if (event.op !== 'c' && (!previousData || JSON.stringify(previousData) !== JSON.stringify(event.before)))
       throw new AppError('CDC before image does not match the current source record. Refresh and preview again.', 409);
+    this.checkQuoteLinks(event);
     const captureMode = options.captureMode ?? (input.source?.captureMode === 'simulated-cdc' ? 'simulated-cdc' : 'external-cdc');
     let saved;
     this.transaction(() => {
@@ -289,13 +349,90 @@ export class CommerceStore {
       .filter(r => brandId === 'all' || r.brand_id === brandId);
     return { records: rows.map(r => ({ recordId: r.record_id, brandId: r.brand_id, data: JSON.parse(r.data_json), occurredAt: r.occurred_at })), systemId, table, revision: this.revision() };
   }
+  customers() {
+    const customers = new Map([['123', 'SYNTHETIC Demo Customer'], ['124', 'Demo Buyer West']]);
+    for (const row of this.db.prepare("SELECT record_id, legacy_json FROM cdc_events WHERE system_id='custom' ORDER BY sequence").all()) {
+      const { data } = JSON.parse(row.legacy_json);
+      customers.set(row.record_id, typeof data.name === 'string' ? data.name : row.record_id);
+    }
+    return [...customers].map(([id, name]) => ({ id, name }));
+  }
+  getQuotes({ customerId, salesAgent, origin } = {}) {
+    const rows = this.sourceRecords({ systemId: 'erp', table: 'quotes' }).records;
+    return rows.map(({ brandId, data }) => ({ brandId, ...data }))
+      .filter(q => (!customerId || q.customerId === customerId) && (!origin || q.origin === origin)
+        && (!salesAgent || q.salesAgent?.toLowerCase() === salesAgent.trim().toLowerCase()));
+  }
+  checkQuoteLinks({ systemId, table, brandId, before, after }) {
+    if (!after || table === 'carts') return;
+    if (before && ['customerId', 'origin', 'salesAgent', 'requestId', 'cpqReference'].some(k => before[k] !== after[k]))
+      throw new AppError('Quote customer, creator and links cannot change.');
+    if (table === 'orders') {
+      if (!after.cpqReference || before) return;
+      const quote = this.getQuotes().find(q => q.brandId === brandId && q.cpqReference === after.cpqReference);
+      if (!quote || quote.status === 'expired') throw new AppError('Choose a matching quote.');
+      for (const source of ['erp', 'ecommerce']) {
+        if (this.sourceRecords({ systemId: source, table, brandId }).records.some(r => r.data.cpqReference === after.cpqReference && r.recordId !== after.orderId))
+          throw new AppError('This quote already has an order.', 409);
+      }
+      return;
+    }
+    if (before && before.cartId !== after.cartId) throw new AppError('Cart links cannot change.');
+    if (before) return;
+    if (!this.customers().some(c => c.id === after.customerId)) throw new AppError('Unknown customer.');
+    const requests = ['cpq','ecommerce'].flatMap(source => this.sourceRecords({ systemId: source, table: 'quote_requests', brandId }).records);
+    if (this.getQuotes().some(q => q.brandId === brandId && q.cpqReference === after.cpqReference))
+      throw new AppError('This CPQ reference already has a quote.', 409);
+    if (table === 'quote_requests') {
+      if (requests.some(r => r.recordId === after.requestId || r.data.cpqReference === after.cpqReference))
+        throw new AppError('Request ID or CPQ reference already used.', 409);
+      if (after.origin !== systemId) throw new AppError('Request origin must match the source system.');
+      if (systemId === 'cpq') return;
+      const cart = JSON.parse(this.rawRecord('ecommerce', 'carts', brandId, after.cartId)?.data_json ?? 'null');
+      if (cart?.status !== 'active') throw new AppError('Choose an active cart from this brand.');
+    } else {
+      const request = requests.find(r => r.data.cpqReference === after.cpqReference)?.data;
+      if ((request || after.requestId) && (!request || request.requestId !== after.requestId ||
+          request.origin !== after.origin || request.customerId !== after.customerId || request.status === 'rejected'))
+        throw new AppError('Choose a matching request for this customer and brand.');
+    }
+  }
+  advanceQuote({ action, systemId, brandId, recordId, amountCents = 14900, customerId = '123' }, notify = true) {
+    const events = [];
+    const publish = input => {
+      const { event } = this.simulatePreview({ brandId, op: 'c', ...input });
+      events.push(this.ingest(event, { notify: false, captureMode: 'simulated-cdc' }).event);
+      return event.after;
+    };
+    const result = this.transaction(() => {
+      if (action === 'request') {
+        const cart = systemId === 'ecommerce' && publish({ systemId, table: 'carts', status: 'active', amountCents });
+        return publish({ systemId, table: 'quote_requests', customerId, amountCents, cartId: cart?.cartId });
+      }
+      const approve = action === 'approve';
+      if (!approve && action !== 'convert') throw new AppError('Unknown quote action.');
+      const table = approve ? 'quote_requests' : 'quotes';
+      const source = { systemId, table, recordId };
+      const current = this.simulatePreview({ ...source, brandId, op: 'u' }).event.before;
+      if (approve ? !current.status.endsWith('_pending') : current.status !== 'pending_order')
+        throw new AppError('This record is no longer pending.', 409);
+      const common = { systemId: 'erp', cpqReference: current.cpqReference, amountCents: current.amountCents };
+      const next = approve
+        ? publish({ ...common, table: 'quotes', origin: current.origin, requestId: recordId, customerId: current.customerId })
+        : publish({ ...common, table: 'orders' });
+      publish({ ...source, op: 'u', status: approve ? 'approved' : 'converted' });
+      return next;
+    });
+    if (notify) for (const event of events) this.hub.emit('commerce.event', event);
+    return result;
+  }
   simulatePreview(input) {
     if (!object(input)) throw new AppError('A simulator configuration is required.');
     if (input.table === 'customers') return { event: { ...customerPayload(input), eventId: randomUUID() } };
     const { systemId, table, op, brandId } = input;
     channel(systemId, table); brand(brandId);
     if (!['c', 'u', 'd'].includes(op)) throw new AppError('Choose a create, update or delete operation.');
-    const key = input.recordId ? id(input.recordId, 'recordId') : op === 'c' ? `${table === 'orders' ? 'ORD' : 'CART'}-${randomUUID().slice(0, 8)}` : id(input.recordId, 'recordId');
+    const key = input.recordId ? id(input.recordId, 'recordId') : op === 'c' ? `${({ orders:'ORD', carts:'CART', quotes:'Q', quote_requests:'QR' })[table]}-${randomUUID().slice(0, 8)}` : id(input.recordId, 'recordId');
     const stored = this.rawRecord(systemId, table, brandId, key);
     const before = stored?.data_json ? JSON.parse(stored.data_json) : null;
     if (op === 'c' && before) throw new AppError('Record already exists. Select update or choose a new ID.', 409);
@@ -304,7 +441,19 @@ export class CommerceStore {
     let after = null;
     if (op !== 'd') {
       const data = { ...before, amountCents: input.amountCents ?? before?.amountCents ?? 14900, currency: 'EUR', status: input.status ?? before?.status ?? (table === 'orders' ? 'placed' : 'abandoned') };
-      if (table === 'orders') {
+      if (table === 'quotes' || table === 'quote_requests') {
+        const request = table === 'quote_requests';
+        if (!before) {
+          const origin = request ? systemId : input.origin;
+          const linked = !request && input.requestId && ['cpq','ecommerce'].includes(origin)
+            ? JSON.parse(this.rawRecord(origin, 'quote_requests', brandId, input.requestId)?.data_json ?? 'null') : null;
+          data.cpqReference = input.cpqReference ?? linked?.cpqReference ?? 'CPQ-' + randomUUID().slice(0, 8);
+          Object.assign(data, { customerId: input.customerId, origin, pricingValidated: origin === 'ecommerce',
+            cartId: input.cartId, requestId: input.requestId, salesAgent: input.salesAgent,
+            status: input.status ?? (request ? 'manager_pending' : 'pending_order'), [keys[table]]: key });
+        }
+      } else if (table === 'orders') {
+        if (!before && input.cpqReference) data.cpqReference = input.cpqReference;
         data.orderId = key; data.placedAt = before?.placedAt ?? occurredAt;
         if (input.cartId !== undefined) { if (input.cartId === '') delete data.cartId; else data.cartId = input.cartId; }
       } else {
@@ -315,12 +464,13 @@ export class CommerceStore {
       after = record(table, data, occurredAt);
     }
     const event = validateCDC({ eventId: randomUUID(), occurredAt, systemId, table, op, brandId, before: op === 'c' ? null : before, after });
+    this.checkQuoteLinks(event);
     return { event: { ...event, source: { systemId, name: SYSTEMS.find(s => s.id === systemId).name, table, captureMode: 'simulated-cdc' } } };
   }
   hubEvents(filters = {}) {
     const { systemId = 'all', table = 'all', op = 'all', brandId = 'all' } = filters;
     if (systemId !== 'all' && ![...SYSTEMS, CUSTOMER_SYSTEM].some(s => s.id === systemId)) throw new AppError('Unknown source system.');
-    if (table !== 'all' && !['orders', 'carts', 'customers'].includes(table)) throw new AppError('Unknown source table.');
+    if (table !== 'all' && !['orders', 'carts', 'customers', 'quotes', 'quote_requests'].includes(table)) throw new AppError('Unknown source table.');
     if (op !== 'all' && !['c', 'u', 'd'].includes(op)) throw new AppError('Unknown CDC operation.');
     if (brandId !== 'all') brand(brandId);
     const limit = Number(filters.limit ?? 50), offset = Number(filters.offset ?? 0);
@@ -350,7 +500,33 @@ export class CommerceStore {
     const orders = selected.filter(r => r.entity_table === 'orders' && r.data.status === 'placed');
     const carts = selected.filter(r => r.entity_table === 'carts');
     const linkedOrder = c => orders.find(o => o.brand_id === c.brand_id && o.data.cartId === c.record_id);
-    const open = carts.filter(c => c.data.status === 'abandoned' && !linkedOrder(c));
+    const customers = new Map(this.customers().map(c => [c.id, c.name]));
+    const requests = selected.filter(r => r.entity_table === 'quote_requests');
+    const quotes = selected.filter(r => r.entity_table === 'quotes');
+    const key = (row, id) => row.brand_id + ':' + id;
+    const byRequest = new Map(requests.map(r => [key(r, r.record_id), r]));
+    const requestFor = q => byRequest.get(key(q, q.data.requestId));
+    const quoted = new Set(quotes.filter(q => q.data.requestId).map(q => key(q, q.data.requestId)));
+    const ordered = new Set(orders.filter(o => o.data.cartId).map(o => key(o, o.data.cartId)));
+    const byReference = new Map(quotes.map(q => [key(q, q.data.cpqReference), q]));
+    const quoteOrders = orders.filter(o => o.data.cpqReference && byReference.has(key(o, o.data.cpqReference)));
+    const converted = new Set(quoteOrders.map(o => key(o, o.data.cpqReference)));
+    const pending = requests.filter(r => r.data.status.endsWith('_pending') && !quoted.has(key(r, r.record_id)));
+    const outstanding = quotes.filter(q => q.data.status === 'pending_order' && !converted.has(key(q, q.data.cpqReference)));
+    const open = carts.filter(c => c.data.status === 'abandoned' && !ordered.has(key(c, c.record_id)));
+    const waiting = [...open, ...pending, ...outstanding];
+    // Use the cart image at request creation, even after subsequent cart edits or deletion.
+    const originalCart = this.db.prepare(`SELECT after_json FROM cdc_events
+      WHERE system_id='ecommerce' AND entity_table='carts' AND brand_id=? AND record_id=?
+        AND sequence < (SELECT MAX(sequence) FROM cdc_events WHERE system_id='ecommerce'
+          AND entity_table='quote_requests' AND brand_id=? AND record_id=? AND op='c')
+      ORDER BY sequence DESC LIMIT 1`);
+    const describe = row => {
+      const request = row.entity_table === 'quotes' ? requestFor(row) : row;
+      const snapshot = request?.data.cartId && originalCart.get(row.brand_id, request.data.cartId, row.brand_id, request.record_id);
+      return { ...row.data, systemId: row.system_id, brandId: row.brand_id, customerName: customers.get(row.data.customerId),
+        request: request?.data, cart: snapshot && JSON.parse(snapshot.after_json) };
+    };
     const recovered = carts.map(c => ({ cart: c, order: linkedOrder(c) })).filter(r => r.order && r.cart.data.abandonedAt && r.cart.data.abandonedAt <= r.order.data.placedAt);
     const sum = rows => rows.reduce((total, r) => total + r.data.amountCents, 0);
     const monthKey = date => date.toISOString().slice(0, 7);
@@ -364,12 +540,15 @@ export class CommerceStore {
     const rules = this.getSubscriptions().subscriptions;
     const events = this.db.prepare('SELECT * FROM cdc_events ORDER BY sequence DESC').all().filter(e => (brandId === 'all' || e.brand_id === brandId) && rules.some(r => r.enabled && r.systemId === e.system_id && r.table === e.entity_table));
     return { demo: true, currency: 'EUR', timezone: 'UTC', asOf: now.toISOString(), brands: BRANDS, systems: SYSTEMS, subscriptions: rules, revision: this.revision(),
-      summary: { grossOrderValueCents: sum(visible), currentMonthValueCents: monthly.at(-1).grossOrderValueCents,
+      quoteOrders: quoteOrders.map(o => ({ ...describe(byReference.get(key(o, o.data.cpqReference))), ...o.data })),
+      quoteRequests: pending.map(describe), quotes: outstanding.map(describe),
+      summary: { waitingValueCents: sum(waiting), requestValueCents: sum(pending), quoteValueCents: sum(outstanding), grossOrderValueCents: sum(visible), currentMonthValueCents: monthly.at(-1).grossOrderValueCents,
         previousMonthValueCents: monthly.at(-2).grossOrderValueCents, currentMonthOrders: monthly.at(-1).orderCount,
         openCartValueCents: sum(open), openCartCount: open.length, nudgedCartCount: open.filter(c => c.data.nudgedAt).length,
         recoveredValueCents: recovered.reduce((total, r) => total + r.order.data.amountCents, 0), recoveredCartCount: recovered.length, totalEvents: events.length },
       monthly,
       brandPerformance: BRANDS.filter(b => brandId === 'all' || b.id === brandId).map(b => ({ ...b, grossOrderValueCents: sum(visible.filter(o => o.brand_id === b.id)), orderCount: visible.filter(o => o.brand_id === b.id).length,
+        waitingValueCents: sum(waiting.filter(r => r.brand_id === b.id)),
         openCartValueCents: sum(open.filter(c => c.brand_id === b.id)), openCartCount: open.filter(c => c.brand_id === b.id).length })),
       carts: open.sort((a, b) => b.data.amountCents - a.data.amountCents).map(c => ({ cartId: c.record_id, brandId: c.brand_id, brandName: BRANDS.find(b => b.id === c.brand_id).name,
         systemId: c.system_id, amountCents: c.data.amountCents, currency: 'EUR', abandonedAt: c.data.abandonedAt, nudgedAt: c.data.nudgedAt, status: c.data.nudgedAt ? 'nudged' : 'open' })),
@@ -415,6 +594,7 @@ export class CommerceStore {
       this.db.exec('DELETE FROM cdc_events; DELETE FROM cdc_records;');
       const now = new Date();
       for (let m = 5; m >= 0; m--) for (let b = 0; b < BRANDS.length; b++) for (let i = 0; i < 8; i++) {
+        if (m === 0 && b === 0 && i === 0) continue; // Replaced by the converted demo quote below.
         const day = Math.min(2 + i * 3, m === 0 ? now.getUTCDate() : 26);
         this.ingest({ eventId: `seed-order-${m}-${b}-${i}`, type: 'order.placed', occurredAt: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - m, day, 0)).toISOString(),
           brandId: BRANDS[b].id, source: 'demo-history', payload: { orderId: `DEMO-${m}-${b}-${i}`, amountCents: 65000 + (5 - m) * 12000 + b * 16000 + i * 7300, currency: 'EUR' } }, { notify: false });
@@ -422,6 +602,14 @@ export class CommerceStore {
       for (let i = 0; i < 7; i++) this.ingest({ eventId: `seed-cart-${i}`, type: 'cart.abandoned', occurredAt: new Date(now.getTime() - (i * 7 + 2) * 3600_000).toISOString(), brandId: BRANDS[i % 3].id, source: 'demo-history',
         payload: { cartId: `CART-DEMO-${1001 + i}`, amountCents: [42900, 18900, 32500, 89500, 24900, 15900, 57900][i], currency: 'EUR' } }, { notify: false });
       this.ingest({ eventId: 'seed-nudge', type: 'cart.nudge_requested', occurredAt: new Date(now.getTime() - 3600_000).toISOString(), brandId: 'northstar', source: 'demo-history', payload: { cartId: 'CART-DEMO-1001' } }, { notify: false });
+      for (const [index, amountCents] of [42000, 89500, 125000, 68000].entries()) {
+        const brandId = BRANDS[index % 3].id;
+        const systemId = index % 2 ? 'ecommerce' : 'cpq';
+        const request = this.advanceQuote({ action: 'request', brandId, systemId, amountCents, customerId: index % 2 ? '124' : '123' }, false);
+        if (index < 2) continue;
+        const quote = this.advanceQuote({ action: 'approve', brandId, systemId, recordId: request.requestId }, false);
+        if (index === 3) this.advanceQuote({ action: 'convert', brandId, systemId: 'erp', recordId: quote.quoteId }, false);
+      }
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('initialized','true')").run();
     });
     this.hub.emit('commerce.event', { type: 'demo.reset' });
