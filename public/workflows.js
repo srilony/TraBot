@@ -7,7 +7,8 @@ const TYPES = {
   schedule_trigger: { title:'Schedule trigger', short:'Schedule', subtitle:'Start at a set interval', icon:'T', prefix:'schedule' },
   condition: { title:'If / then / else', short:'Condition', subtitle:'Choose the next branch', icon:'?', prefix:'condition' },
   update_crm: { title:'Update CRM', short:'CRM POST', subtitle:'Send customer data to n8n', icon:'CRM', prefix:'crm' },
-  http_get: { title:'Get data', short:'HTTP GET', subtitle:'Bring in system context', icon:'GET', prefix:'lookup' },
+  get_quotes: { title:'Get Quotes', short:'ERP quotes', subtitle:'Simulated ERP quotes', icon:'Q', prefix:'quotes' },
+  http_get: { title:'HTTP GET', short:'HTTP GET', subtitle:'Bring in system context', icon:'GET', prefix:'lookup' },
   email: { title:'Send email', short:'Email', subtitle:'Send through Resend', icon:'@', prefix:'email' },
 };
 const FALLBACK_PATHS = ['event.eventId','event.systemId','event.table','event.op','event.brandId','event.occurredAt','event.after.orderId','event.after.cartId','event.after.amountCents','event.after.currency','event.after.status','event.before.amountCents','schedule.scheduledAt'];
@@ -71,11 +72,14 @@ function defaultConfig(type){
   if(type==='schedule_trigger')return {startAt:new Date(Date.now()+60000).toISOString(),interval:1,unit:'minutes'};
   if(type==='condition')return {left:{kind:'path',value:'vars.amount'},operator:'gt',right:{kind:'constant',value:15000}};
   if(type==='update_crm')return {url:state.catalog?.capabilities?.crm?.url||'https://srilony.app.n8n.cloud/webhook-test/cdc-webhook',credentialRef:'n8n-basic',table:'customers',idField:'customerid',fields:Object.fromEntries(['customerid','name','emailid','phone','nationality','documentID'].map(key=>[key,{kind:'path',value:'event.data.'+key}]))};
+  if(type==='get_quotes')return {customerId:'',origin:'',salesAgent:''};
   if(type==='http_get')return {url:'/api/workflow-demo/reference?brandId={{event.brandId}}'};
   return {delivery:'resend',to:'',subject:'Order {{event.after.orderId}} requires a review',text:'Order {{event.after.orderId}} has a value of {{event.after.amountCents}} EUR cents.'};
 }
 function addNode(type,position){
-  if(!TYPES[type])return;
+  if(!TYPES[type] || type==='http_get')return;
+  if(type==='get_quotes' && trigger()?.type!=='schedule_trigger')return;
+  if(type==='event_trigger' && state.flow.nodes.some(n=>n.type==='get_quotes'))return notify('Remove Get Quotes before adding an event trigger.');
   if((type==='event_trigger'||type==='schedule_trigger')&&trigger()){notify('A flow has one starting trigger. Remove the current trigger to replace it.');selectNode(trigger().id);return;}
   if(state.flow.nodes.length>=(state.catalog?.limits?.maxNodes||25))return notify('This prototype supports up to 25 blocks per flow.',true);
   let count=1;while(nodeById(TYPES[type].prefix+count))count++;
@@ -84,8 +88,9 @@ function addNode(type,position){
   const node={id:TYPES[type].prefix+count,type,position:{x:Math.min(SIZE.stageWidth-260,Math.max(20,Math.round(point.x/10)*10)),y:Math.min(SIZE.stageHeight-180,Math.max(20,Math.round(point.y/10)*10))},config:defaultConfig(type)};
   state.flow.nodes.push(node);state.selected=node.id;state.edge=null;setDirty();renderCanvas();renderInspector();
 }
-function nodeSummary(node){const c=node.config||{};if(node.type==='event_trigger')return `${c.matches?.length||0} event type${c.matches?.length===1?'':'s'} · ${c.fields?.length||0} selected values`;if(node.type==='schedule_trigger')return `Every ${c.interval||'…'} ${c.unit||'minutes'}`;if(node.type==='condition')return `${c.left?.kind==='path'?c.left.value:JSON.stringify(c.left?.value)} ${c.operator||'eq'} ${c.operator==='exists'?'':c.right?.kind==='path'?c.right.value:JSON.stringify(c.right?.value)}`;if(node.type==='http_get')return c.url||'Configure a JSON endpoint';return c.to||'Add a recipient';}
+function nodeSummary(node){const c=node.config||{};if(node.type==='event_trigger')return `${c.matches?.length||0} event type${c.matches?.length===1?'':'s'} · ${c.fields?.length||0} selected values`;if(node.type==='schedule_trigger')return `Every ${c.interval||'…'} ${c.unit||'minutes'}`;if(node.type==='condition')return `${c.left?.kind==='path'?c.left.value:JSON.stringify(c.left?.value)} ${c.operator||'eq'} ${c.operator==='exists'?'':c.right?.kind==='path'?c.right.value:JSON.stringify(c.right?.value)}`;if(node.type==='get_quotes')return [c.customerId,c.salesAgent,c.origin==='ecommerce'?'E-commerce':c.origin==='sales_agent'?'Sales agent':''].filter(Boolean).join(' · ')||'All ERP quotes';if(node.type==='http_get')return c.url||'Configure a JSON endpoint';return c.to||'Add a recipient';}
 function renderCanvas(){
+  $('nodePalette').querySelector('[data-add-node="get_quotes"]').hidden=trigger()?.type!=='schedule_trigger';
   $('nodeLayer').innerHTML=state.flow.nodes.map(n=>{const type=TYPES[n.type]||{title:n.type,icon:'?',short:n.type};return `<article class="wf-node wf-type-${escape(n.type)}${n.type==='condition'?' condition':''}${state.selected===n.id?' selected':''}" data-node="${escape(n.id)}" tabindex="0" role="group" aria-label="${escape(type.title)} block ${escape(n.id)}"><div class="wf-node-header" data-move="${escape(n.id)}"><span class="wf-block-icon" aria-hidden="true">${escape(type.icon)}</span><div><strong class="wf-node-title">${escape(type.title)}</strong><span class="wf-node-id">${escape(n.id)}</span></div></div><p class="wf-node-summary" title="${escape(nodeSummary(n))}">${escape(nodeSummary(n))}</p><div class="wf-node-foot"><span>${escape(type.short)}</span><span>Configure →</span></div>${n.type.endsWith('_trigger')?'':`<button type="button" class="wf-node-port input" data-input="${escape(n.id)}" aria-label="Connect input of ${escape(n.id)}"></button>`}${n.type==='condition'?`<span class="wf-condition-label true">Then · true</span><button type="button" class="wf-node-port output true" data-output="${escape(n.id)}" data-port="true" aria-label="Connect true output of ${escape(n.id)}"></button><span class="wf-condition-label false">Else · false</span><button type="button" class="wf-node-port output false" data-output="${escape(n.id)}" data-port="false" aria-label="Connect false output of ${escape(n.id)}"></button>`:`<button type="button" class="wf-node-port output" data-output="${escape(n.id)}" data-port="next" aria-label="Connect output of ${escape(n.id)}"></button>`}</article>`;}).join('');
   state.flow.nodes.forEach(n=>{const el=document.querySelector(`[data-node="${CSS.escape(n.id)}"]`);el.style.left=`${n.position.x}px`;el.style.top=`${n.position.y}px`;});
   $('emptyCanvas').hidden=!!state.flow.nodes.length;$('canvasSummary').textContent=`${state.flow.nodes.length} blocks · ${state.flow.edges.length} connections`;
@@ -113,7 +118,7 @@ function stagePoint(event){const box=$('canvasStage').getBoundingClientRect();re
 function setZoom(value){state.zoom=Math.max(.35,Math.min(1.5,value));$('canvasStage').style.transform=`scale(${state.zoom})`;$('canvasSpace').style.width=`${SIZE.stageWidth*state.zoom}px`;$('canvasSpace').style.height=`${SIZE.stageHeight*state.zoom}px`;$('zoomValue').textContent=I18n.number(state.zoom,{style:'percent',maximumFractionDigits:0});}
 function fitCanvas(){const nodes=state.flow.nodes;if(!nodes.length){setZoom(1);return;}const minX=Math.min(...nodes.map(n=>n.position.x)),maxX=Math.max(...nodes.map(n=>n.position.x+SIZE.width));const minY=Math.min(...nodes.map(n=>n.position.y)),maxY=Math.max(...nodes.map(n=>n.position.y+(n.type==='condition'?155:128)));const viewport=$('canvasViewport');setZoom(Math.min(1,(viewport.clientWidth-65)/(maxX-minX),(viewport.clientHeight-70)/(maxY-minY)));viewport.scrollLeft=Math.max(0,minX*state.zoom-30);viewport.scrollTop=Math.max(0,minY*state.zoom-35);}
 function removeEdge(id){state.flow.edges=state.flow.edges.filter(e=>e.id!==id);if(state.edge===id)state.edge=null;setDirty();renderCanvas();}
-function variablePaths(){const paths=new Set([...(state.catalog?.variablePaths||FALLBACK_PATHS),...FALLBACK_PATHS]);const t=trigger();(t?.config.fields||[]).forEach(f=>{if(f.key)paths.add('vars.'+f.key);});state.flow.nodes.filter(n=>n.type==='http_get').forEach(n=>['status','data','data.limitCents','data.teamEmail','data.currency','data.brandId'].forEach(path=>paths.add(`nodes.${n.id}.${path}`)));return[...paths];}
+function variablePaths(){const paths=new Set([...(state.catalog?.variablePaths||FALLBACK_PATHS),...FALLBACK_PATHS]);const t=trigger();(t?.config.fields||[]).forEach(f=>{if(f.key)paths.add('vars.'+f.key);});state.flow.nodes.filter(n=>n.type==='http_get').forEach(n=>['status','data','data.limitCents','data.teamEmail','data.currency','data.brandId'].forEach(path=>paths.add(`nodes.${n.id}.${path}`)));state.flow.nodes.filter(n=>n.type==='get_quotes').forEach(n=>['quotes','count','quotes.0.quoteId'].forEach(path=>paths.add(`nodes.${n.id}.${path}`)));return[...paths];}
 function renderReferences(){const paths=variablePaths();$('wfVariablePaths').innerHTML=paths.map(path=>`<option value="${escape(path)}"></option>`).join('');$('variableReference').innerHTML=paths.slice(0,24).map(path=>`<code>${escape(path)}</code>`).join('');$('connectionList').innerHTML=state.flow.edges.length?state.flow.edges.map(e=>`<li>${escape(e.source)} <span>(${escape(e.port)}) →</span> ${escape(e.target)} <button type="button" data-remove-edge="${escape(e.id)}">Remove</button></li>`).join(''):'<li>No connections yet. Click an output dot, then an input dot.</li>';}
 function field(label,control,hint=''){return`<label class="wf-field">${label}${control}${hint?`<span class="wf-field-hint">${hint}</span>`:''}</label>`;}
 function configInput(key,value,{type='text',id='',placeholder='',template=false,attrs=''}={}){return`<input ${id?`id="${id}"`:''} type="${type}" data-config="${key}" ${template?'data-template-field="true"':''} value="${escape(value)}" placeholder="${escape(placeholder)}" ${attrs}>`;}
@@ -151,6 +156,12 @@ function renderInspector(){
     html+=field('Table',configInput('table',c.table))+field('ID field',configInput('idField',c.idField));
     html+=field('Customer fields (JSON)',`<textarea id="wfCrmFields" rows="15" spellcheck="false">${escape(JSON.stringify(c.fields,null,2))}</textarea>`,'Each field uses {"kind":"path","value":"event.data.customerid"} or {"kind":"constant","value":123}. Variables and earlier node paths preserve native types.');
     html+='<p class="wf-field-hint">Test flow sends a real POST. No automatic retries. HTTP acceptance does not verify database persistence.</p>';
+  }else if(node.type==='get_quotes'){
+    const select=(key,items)=>`<select data-config="${key}">${items.map(([value,label])=>`<option value="${escape(value)}" ${value===(c[key]||'')?'selected':''}>${escape(label)}</option>`).join('')}</select>`;
+    html+=field('Customer',select('customerId',[['','All customers'],...state.catalog.customers.map(x=>[x.id,x.name+' · '+x.id])]));
+    html+=field('Created by',select('origin',[['','Any creator'],['ecommerce','Customer via e-commerce'],['sales_agent','Sales agent in ERP']]));
+    if(c.origin!=='ecommerce')html+=field('Sales agent name',configInput('salesAgent',c.salesAgent||''),'Leave blank for any agent. Matches the full name.');
+    html+=`<div class="wf-info">Reads simulated ERP quotes across all brands and statuses. Use <code>nodes.${escape(node.id)}.quotes</code> and <code>nodes.${escape(node.id)}.count</code> downstream.</div>`;
   }else if(node.type==='http_get'){
     html+=field('HTTP GET URL',`<textarea id="wfHttpUrl" data-config="url" data-template-field="true" class="wf-code-field" rows="4" spellcheck="false" placeholder="https://api.example.com/orders/{{vars.orderId}}">${escape(c.url||'')}</textarea>`,'Use a public JSON endpoint or the built-in demo reference. Variable values can be inserted in the URL.');
     html+=`<div class="wf-info">The JSON response is available as <code>nodes.${escape(node.id)}.data</code>. For the demo reference, compare against <code>nodes.${escape(node.id)}.data.limitCents</code>.</div>`;
@@ -173,7 +184,9 @@ $('nodeInspector').addEventListener('input',event=>{
     const key=input.dataset.config;let value=input.value;
     if(key==='interval')value=input.value===''?'':Number(input.value);
     if(key==='startAt'){const date=new Date(input.value);value=Number.isFinite(date.getTime())?date.toISOString():'';}
-    node.config[key]=value;configChanged(node);
+    node.config[key]=value;
+    if(key==='origin' && value==='ecommerce')node.config.salesAgent='';
+    configChanged(node,{redrawInspector:key==='origin'});
   }else if(input.dataset.mapping!==undefined){node.config.fields[Number(input.dataset.mapping)][input.dataset.mapPart]=input.value;configChanged(node);
   }else if(input.dataset.operand&&input.dataset.part==='value'){
     const side=input.dataset.operand,kind=node.config[side].kind,type=input.dataset.constantType;
@@ -236,7 +249,7 @@ async function openTest(){
   }
   $('testDialog').showModal();
 }
-$('nodePalette').innerHTML=Object.entries(TYPES).map(([type,value])=>`<button type="button" class="wf-palette-block wf-type-${type}" draggable="true" data-add-node="${type}" aria-label="Add ${escape(value.title)} block"><span class="wf-block-icon" aria-hidden="true">${escape(value.icon)}</span><span><strong>${escape(value.title)}</strong><small>${escape(value.subtitle)}</small></span></button>`).join('');
+$('nodePalette').innerHTML=Object.entries(TYPES).filter(([type])=>type!=='http_get').map(([type,value])=>`<button type="button" class="wf-palette-block wf-type-${type}" draggable="true" data-add-node="${type}" aria-label="Add ${escape(value.title)} block"><span class="wf-block-icon" aria-hidden="true">${escape(value.icon)}</span><span><strong>${escape(value.title)}</strong><small>${escape(value.subtitle)}</small></span></button>`).join('');
 $('nodePalette').addEventListener('click',event=>{const button=event.target.closest('[data-add-node]');if(button)addNode(button.dataset.addNode);});
 $('nodePalette').addEventListener('dragstart',event=>{const button=event.target.closest('[data-add-node]');if(button){event.dataTransfer.setData('application/x-commerce-block',button.dataset.addNode);event.dataTransfer.setData('text/plain',button.dataset.addNode);event.dataTransfer.effectAllowed='copy';}});
 $('canvasViewport').addEventListener('dragover',event=>{if(event.dataTransfer.types.includes('application/x-commerce-block')){event.preventDefault();event.dataTransfer.dropEffect='copy';}});

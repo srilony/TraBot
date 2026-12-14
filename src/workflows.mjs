@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { AppError, SYSTEMS, CUSTOMER_SYSTEM, customerPayload, rejectCredentials } from './store.mjs';
 
-const TYPES = new Set(['event_trigger', 'schedule_trigger', 'condition', 'http_get', 'update_crm', 'email']);
+const TYPES = new Set(['event_trigger', 'schedule_trigger', 'condition', 'get_quotes', 'http_get', 'update_crm', 'email']);
 const UNITS = { seconds: 1000, minutes: 60000, hours: 3600000, days: 86400000 };
 const BAD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const OPERATORS = new Set(['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'contains', 'exists']);
@@ -81,7 +81,7 @@ export function validateWorkflow(definition) {
     const c = node.config;
     if (!isObject(c)) { error('Configure this block.', node.id); continue; }
     if (node.type === 'event_trigger') {
-      if (!Array.isArray(c.matches) || !c.matches.length || c.matches.length > 10 || c.matches.some(m => !isObject(m) || ![...SYSTEMS, CUSTOMER_SYSTEM].some(s => s.id === m.systemId && s.tables.includes(m.table)) || !(m.systemId === 'custom' ? ['c'] : ['c', 'u', 'd']).includes(m.op))) error('Select one or more source/event types.', node.id);
+      if (!Array.isArray(c.matches) || !c.matches.length || c.matches.length > 16 || c.matches.some(m => !isObject(m) || ![...SYSTEMS, CUSTOMER_SYSTEM].some(s => s.id === m.systemId && s.tables.includes(m.table)) || !(m.systemId === 'custom' ? ['c'] : ['c', 'u', 'd']).includes(m.op))) error('Select one or more source/event types.', node.id);
       const fields = c.fields ?? [], names = new Set();
       if (!Array.isArray(fields) || fields.length > 30) error('Select at most 30 named event fields.', node.id);
       else for (const field of fields) {
@@ -101,6 +101,16 @@ export function validateWorkflow(definition) {
           try { readPath({}, input.value, { optional: true }); } catch { error('Use a safe variable path for the comparison.', node.id); }
         } else if (!(input.value === null || ['string', 'boolean'].includes(typeof input.value) || typeof input.value === 'number' && Number.isFinite(input.value))) error('Constants must be text, numbers, booleans or null.', node.id);
       }
+    }
+    if (node.type === 'get_quotes') {
+      if (!nodes.some(n => n?.type === 'schedule_trigger') || nodes.some(n => n?.type === 'event_trigger'))
+        error('Get Quotes requires a schedule trigger.', node.id);
+      if (Object.keys(c).some(k => !['customerId','salesAgent','origin'].includes(k)))
+        error('Get Quotes supports only customer, origin and sales agent filters.', node.id);
+      if (!['', 'sales_agent', 'ecommerce'].includes(c.origin ?? '') ||
+          ['customerId', 'salesAgent'].some(k => c[k] !== undefined && (typeof c[k] !== 'string' || c[k].length > 100)) ||
+          (c.origin === 'ecommerce' && c.salesAgent))
+        error('Choose compatible customer and creator filters.', node.id);
     }
     if (node.type === 'http_get' && (typeof c.url !== 'string' || !c.url.trim() || c.url.length > 4096)) error('Enter an HTTP GET URL.', node.id);
     if (node.type === 'update_crm') {
@@ -156,7 +166,7 @@ export function validateWorkflow(definition) {
     const walk = id => { if (reachable.has(id)) return; reachable.add(id); for (const edge of edges.filter(e => e?.source === id && byId.has(e.target))) walk(edge.target); };
     walk(triggers[0].id);
     for (const id of ids) if (!reachable.has(id)) error('Connect this block to the trigger.', id);
-    if (nodes.length === 1) error('Add at least one condition, HTTP GET or email block after the trigger.');
+    if (nodes.length === 1) error('Add a condition or action after the trigger.');
   }
   return { valid: !errors.length, errors };
 }
@@ -359,6 +369,10 @@ export class WorkflowEngine {
             const result = compare(c.operator, left, right);
             step.input = { left: left ?? null, operator: c.operator, right };
             step.output = { result, left: left ?? null, right }; port = result ? 'true' : 'false';
+          } else if (current.type === 'get_quotes') {
+            step.input = c;
+            const quotes = this.store.getQuotes(c);
+            step.output = { quotes, count: quotes.length };
           } else if (current.type === 'http_get') {
             const url = renderTemplate(c.url, context, { encode: true }); step.input = { url };
             step.output = await this.io.getJSON(url);
@@ -387,7 +401,7 @@ export class WorkflowEngine {
     }
   }
   catalog() {
-    const eventOptions = [...SYSTEMS, CUSTOMER_SYSTEM].flatMap(s => s.tables.flatMap(table => (s.id === 'custom' ? ['c'] : ['c', 'u', 'd']).map(op => ({ id: `${s.id}:${table}:${op}`, systemId: s.id, table, op, label: `${s.name} · ${table === 'orders' ? 'Order' : table === 'customers' ? 'Customer event' : 'Cart'} ${op === 'c' ? 'created' : op === 'u' ? 'updated' : 'deleted'}` }))));
+    const eventOptions = [...SYSTEMS, CUSTOMER_SYSTEM].flatMap(s => s.tables.flatMap(table => (s.id === 'custom' ? ['c'] : ['c', 'u', 'd']).map(op => ({ id: `${s.id}:${table}:${op}`, systemId: s.id, table, op, label: `${s.name} · ${table === 'orders' ? 'Order' : table === 'customers' ? 'Customer event' : table === 'quotes' ? 'Quote' : table === 'quote_requests' ? 'Quote request' : 'Cart'} ${op === 'c' ? 'created' : op === 'u' ? 'updated' : 'deleted'}` }))));
     const eventExample = { name: 'Order threshold alert', enabled: false, nodes: [
       { id: 'trigger', type: 'event_trigger', position: { x: 80, y: 150 }, config: { matches: [{ systemId: 'erp', table: 'orders', op: 'c' }], fields: [{ key: 'amount', path: 'event.after.amountCents' }, { key: 'orderId', path: 'event.after.orderId' }] } },
       { id: 'lookup', type: 'http_get', position: { x: 350, y: 150 }, config: { url: '/api/workflow-demo/reference?brandId={{event.brandId}}' } },
@@ -400,10 +414,10 @@ export class WorkflowEngine {
     ] };
     const scheduleExample = { name: 'Scheduled portfolio check', enabled: false, nodes: [
       { id: 'schedule', type: 'schedule_trigger', position: { x: 80, y: 130 }, config: { startAt: iso(dateValue(this.clock()).getTime() + 60000), interval: 1, unit: 'hours' } },
-      { id: 'lookup', type: 'http_get', position: { x: 350, y: 130 }, config: { url: '/api/workflow-demo/reference?brandId=northstar' } },
-      { id: 'email', type: 'email', position: { x: 620, y: 130 }, config: { delivery: 'resend', to: 'operations@example.invalid', subject: 'Scheduled commerce check', text: 'Scheduled at {{schedule.scheduledAt}}. Reference limit: {{nodes.lookup.data.limitCents}} EUR cents.' } },
+      { id: 'lookup', type: 'get_quotes', position: { x: 350, y: 130 }, config: {} },
+      { id: 'email', type: 'email', position: { x: 620, y: 130 }, config: { delivery: 'resend', to: 'operations@example.invalid', subject: 'Scheduled commerce check', text: 'Scheduled at {{schedule.scheduledAt}}. ERP quotes: {{nodes.lookup.count}}.' } },
     ], edges: [{ id: 's1', source: 'schedule', target: 'lookup', port: 'next' }, { id: 's2', source: 'lookup', target: 'email', port: 'next' }] };
-    return { eventOptions, examples: [eventExample, scheduleExample], variablePaths: ['event.data', 'event.idField', 'event.data.customerid', 'event.data.name', 'event.data.emailid', 'event.data.phone', 'event.data.nationality', 'event.data.documentID', 'event.eventId', 'event.sequence', 'event.brandId', 'event.systemId', 'event.table', 'event.op', 'event.occurredAt', 'event.receivedAt', 'event.source.name', 'event.source.captureMode', 'event.after.orderId', 'event.after.cartId', 'event.after.amountCents', 'event.after.currency', 'event.after.status', 'event.before.amountCents', 'event.payload.amountCents', 'event.payload.orderId', 'event.payload.cartId', 'event.payload.status', 'schedule.scheduledAt', 'schedule.missedIntervals'], capabilities: this.io.capabilities(), limits: { maxNodes: 25, maxEdges: 50 } };
+    return { customers: this.store.customers(), eventOptions, examples: [eventExample, scheduleExample], variablePaths: ['event.data', 'event.idField', 'event.data.customerid', 'event.data.name', 'event.data.emailid', 'event.data.phone', 'event.data.nationality', 'event.data.documentID', 'event.eventId', 'event.sequence', 'event.brandId', 'event.systemId', 'event.table', 'event.op', 'event.occurredAt', 'event.receivedAt', 'event.source.name', 'event.source.captureMode', 'event.after.orderId', 'event.after.cartId', 'event.after.amountCents', 'event.after.currency', 'event.after.status', 'event.before.amountCents', 'event.payload.amountCents', 'event.payload.orderId', 'event.payload.cartId', 'event.payload.status', 'schedule.scheduledAt', 'schedule.missedIntervals'], capabilities: this.io.capabilities(), limits: { maxNodes: 25, maxEdges: 50 } };
   }
   async close() {
     this.closed = true; clearInterval(this.timer); this.unsubscribe?.();

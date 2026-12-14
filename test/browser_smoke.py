@@ -16,6 +16,9 @@ from playwright.sync_api import expect, sync_playwright
 BASE = os.environ.get('DEMO_BASE_URL', 'http://127.0.0.1:3000').rstrip('/')
 ARTIFACTS = Path(os.environ.get('DEMO_ARTIFACT_DIR', '/tmp/commerce-cdc-browser'))
 DEFAULTS = [
+    {'systemId': 'ecommerce', 'table': 'quote_requests', 'enabled': True},
+    {'systemId': 'cpq', 'table': 'quote_requests', 'enabled': True},
+    {'systemId': 'erp', 'table': 'quotes', 'enabled': True},
     {'systemId': 'erp', 'table': 'orders', 'enabled': True},
     {'systemId': 'ecommerce', 'table': 'orders', 'enabled': False},
     {'systemId': 'ecommerce', 'table': 'carts', 'enabled': True},

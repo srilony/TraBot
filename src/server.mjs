@@ -59,6 +59,7 @@ export function createApp(store) {
         if (!store.catalog().brands.some(b => b.id === brandId)) throw new AppError('Unknown brandId.');
         return json(200, { brandId, limitCents: 15000, teamEmail: 'operations@example.invalid', currency: 'EUR', source: 'Demo HTTP reference' });
       }
+      if (req.method === 'GET' && url.pathname === '/api/customers') return json(200, { customers: store.customers() });
       if (req.method === 'GET' && url.pathname === '/api/catalog') return json(200, store.catalog());
       if (req.method === 'GET' && url.pathname === '/api/subscriptions') return json(200, store.getSubscriptions());
       if (req.method === 'GET' && url.pathname === '/api/hub/events') return json(200, store.hubEvents(filters));
@@ -100,6 +101,7 @@ export function createApp(store) {
         if (req.method === 'PUT' && url.pathname === '/api/subscriptions') return json(200, store.setSubscriptions(input.subscriptions));
         if (req.method !== 'POST') return json(404, { error: 'Not found.' });
         if (['/api/events', '/api/hub/events'].includes(url.pathname)) return json(200, store.ingest(input));
+        if (url.pathname === '/api/quotes/advance') return json(200, store.advanceQuote(input));
         if (url.pathname === '/api/simulator/preview') return json(200, store.simulatePreview(input));
         if (url.pathname === '/api/demo/reset') { store.resetDemo(); return json(200, { ok: true }); }
         const match = url.pathname.match(/^\/api\/demo\/(order|abandon|nudge|recover)$/);

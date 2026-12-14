@@ -272,7 +272,7 @@ async function stream(url, name) {
 test('HTTP simulator preview, hub ingestion, records, filters and subscription routing complete one flow', async t => {
   const { base, send } = await httpFixture(t);
   const catalog = await (await fetch(base + '/api/catalog')).json();
-  assert.equal(catalog.systems.length, 2);
+  assert.equal(catalog.systems.length, 3);
   const preview = await (await send('/api/simulator/preview', { systemId: 'ecommerce', table: 'orders', op: 'c', brandId: 'northstar', recordId: 'http-order', amountCents: 4500, status: 'placed' })).json();
   assert.equal((await (await fetch(base + '/api/hub/events')).json()).total, 0);
   assert.equal((await send('/api/hub/events', preview.event)).status, 200);

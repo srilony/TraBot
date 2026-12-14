@@ -9,13 +9,13 @@ const safeColor = color => /^#[0-9a-f]{6}$/i.test(color || '') ? color : '#426d6
 const opName = op => ({ c: 'Create', u: 'Update', d: 'Delete' }[op] || op);
 const systemName = id => state.catalog?.systems.find(s => s.id === id)?.name || id;
 const brandName = id => state.catalog?.brands.find(b => b.id === id)?.name || id;
-const tableName = table => table === 'orders' ? 'Orders' : table === 'carts' ? 'Carts' : table;
+const tableName = table => table === 'orders' ? 'Orders' : table === 'carts' ? 'Carts' : table === 'quote_requests' ? 'Quote requests' : table === 'quotes' ? 'Quotes' : table;
 const ruleKey = rule => `${rule.systemId}.${rule.table}`;
 const timestamp = value => {
   const date = new Date(value);
   return Number.isFinite(date.getTime()) ? I18n.date(value) : '—';
 };
-const recordId = event => event.data?.[event.idField] ?? (event.after?.orderId || event.after?.cartId || event.before?.orderId || event.before?.cartId || event.payload?.orderId || event.payload?.cartId || '—');
+const recordId = event => event.data?.[event.idField] ?? (event.after?.quoteId || event.after?.requestId || event.before?.quoteId || event.before?.requestId || event.after?.orderId || event.after?.cartId || event.before?.orderId || event.before?.cartId || event.payload?.orderId || event.payload?.cartId || '—');
 function notify(message, error = false) {
   clearTimeout(state.toastTimer); $('toast').textContent = message; $('toast').classList.toggle('error', error); $('toast').hidden = false;
   state.toastTimer = setTimeout(() => { $('toast').hidden = true; }, error ? 8000 : 4500);
@@ -88,12 +88,13 @@ function renderCommerce(data) {
   $('totalEvents').textContent = count(summary.totalEvents);
   $('hubDetail').textContent = 'From your selected source channels';
   $('sixMonthRevenue').textContent = money(summary.grossOrderValueCents);
-  $('opportunityTotal').textContent = money(summary.openCartValueCents);
-  $('opportunitySubtitle').textContent = `${count(summary.openCartCount)} unconverted carts awaiting action`;
+  renderQuotes(data);
+  $('opportunityTotal').textContent = money(summary.waitingValueCents);
+  $('opportunitySubtitle').textContent = `${count(summary.openCartCount)} carts · ${count(data.quoteRequests.length)} requests · ${count(data.quotes.length)} quotes`;
   $('brandsCount').textContent = `${data.brandPerformance.length} brand${data.brandPerformance.length === 1 ? '' : 's'}`;
   renderChart(data.monthly.map(month => ({ ...month, label: new Intl.DateTimeFormat(I18n.locale, { month: 'short', timeZone: 'UTC' }).format(new Date(month.month + '-01T00:00:00Z')) })));
-  const max = Math.max(...data.brandPerformance.map(b => b.openCartValueCents), 1);
-  $('opportunityBars').innerHTML = data.brandPerformance.map(b => `<div><div class="bar-heading"><span class="bar-brand"><i class="brand-dot" data-bar-color="${safeColor(b.color)}"></i>${escape(b.name)}</span><span class="bar-amount">${money(b.openCartValueCents)}</span></div><div class="bar-track" role="img" aria-label="${escape(b.name)}: ${money(b.openCartValueCents)} opportunity"><div class="bar-fill" data-bar-color="${safeColor(b.color)}" data-fill="${b.openCartValueCents / max * 100}"></div></div></div>`).join('');
+  const max = Math.max(...data.brandPerformance.map(b => b.waitingValueCents), 1);
+  $('opportunityBars').innerHTML = data.brandPerformance.map(b => `<div><div class="bar-heading"><span class="bar-brand"><i class="brand-dot" data-bar-color="${safeColor(b.color)}"></i>${escape(b.name)}</span><span class="bar-amount">${money(b.waitingValueCents)}</span></div><div class="bar-track" role="img" aria-label="${escape(b.name)}: ${money(b.waitingValueCents)} opportunity"><div class="bar-fill" data-bar-color="${safeColor(b.color)}" data-fill="${b.waitingValueCents / max * 100}"></div></div></div>`).join('');
   $('brandTable').innerHTML = data.brandPerformance.map(b => `<tr><th scope="row"><span class="brand-cell">${brandAvatar(b)}<span><strong>${escape(b.name)}</strong><span class="category">${escape(b.category)}</span></span></span></th><td>${money(b.grossOrderValueCents)}</td><td>${count(b.orderCount)}</td><td>${money(b.openCartValueCents)} <span class="column-note">${count(b.openCartCount)} carts</span></td></tr>`).join('');
   $('cartsCount').textContent = count(summary.openCartCount);
   $('cartList').innerHTML = data.carts.length ? data.carts.map(c => `<article class="cart-item subscribed-cart"><div class="cart-main">${brandAvatar(brands.get(c.brandId), true)}<div><div class="cart-title">${escape(c.brandName || brandName(c.brandId))}${c.nudgedAt ? '<span class="nudge-tag">Nudge recorded</span>' : ''}</div><div class="cart-meta">${escape(c.cartId)} · Abandoned ${escape(relativeTime(c.abandonedAt))}</div></div></div><div class="cart-amount">${money(c.amountCents)}</div></article>`).join('') : '<p class="empty-state">No subscribed open carts.<br>Check subscriptions or publish an abandoned cart in the simulator.</p>';
@@ -162,6 +163,93 @@ async function loadSourceRecords() {
     populateRecord();
   } catch (error) { if (epoch === state.recordsEpoch) { state.records = []; $('simExisting').innerHTML = '<option value="">Records unavailable</option>'; notify(error.message, true); syncSimulatorButtons(); } }
 }
+function renderQuotes(data) {
+  const stages = [
+    ['requestList', 'Requests to approve', data.quoteRequests],
+    ['quoteList', 'Quotes to convert', data.quotes],
+    ['quoteOrderList', 'Orders from quotes', data.quoteOrders]
+  ];
+  $('quoteStages').innerHTML = stages.map(([, label, rows]) =>
+    `<div><strong>${count(rows.length)}</strong> ${label}<small>${money(rows.reduce((sum, r) => sum + r.amountCents, 0))}</small></div>`
+  ).join('');
+  for (const [list, label, rows] of stages) {
+    $(list).innerHTML = rows.map(q => {
+      const action = q.quoteId ? 'convert' : 'approve';
+      const source = q.salesAgent || systemName(q.request?.origin || q.origin);
+      const history = [q.requestId, q.quoteId, q.orderId].filter(Boolean).join(' → ');
+      const detail = q.request?.cartId ? ' · Cart ' + q.request.cartId + (q.cart ? ' · ' + money(q.cart.amountCents) : '') : '';
+      return `<article class="quote-row">
+        <div><strong>${escape(q.cpqReference)}</strong><small>${escape(history)}</small></div>
+        <div>${escape(q.customerName || q.customerId)}<small>${escape(brandName(q.brandId))}</small></div>
+        <div>${escape(source + detail)}<small>${escape(quoteStatuses.quote_requests[q.status] || (q.orderId ? 'Order placed' : 'Awaiting order'))}</small></div>
+        <strong>${money(q.amountCents)}</strong>
+        ${q.orderId ? '' : `<button class="button button-muted" data-action="${action}" data-system-id="${q.systemId}" data-brand-id="${escape(q.brandId)}" data-record-id="${escape(q.quoteId || q.requestId)}">${q.quoteId ? 'Convert to order' : 'Approve'}</button>`}
+      </article>`;
+    }).join('') || `<p class="quote-empty">No ${label.toLowerCase()} for this selection.</p>`;
+  }
+}
+function advanceQuote(button, body) {
+  perform(button, async () => {
+    const record = await api('/api/quotes/advance', { method: 'POST', body });
+    notify(`${record.orderId || record.quoteId || record.requestId} created · ${record.cpqReference}`);
+  });
+}
+$('quickRequest').addEventListener('submit', event => {
+  event.preventDefault();
+  advanceQuote(event.submitter, { action: 'request', systemId: $('requestSource').value,
+    brandId: state.brandId === 'all' ? state.catalog.brands[0].id : state.brandId });
+});
+document.querySelector('.quote-pipeline').addEventListener('click', event => {
+  const button = event.target.closest('button[data-action]');
+  if (button) advanceQuote(button, { ...button.dataset });
+});
+
+const quoteStatuses = {
+  quote_requests: { manager_pending: 'Purchaser’s manager approval', sales_pending: 'Sales contact approval', approved: 'Approved', rejected: 'Rejected' },
+  quotes: { pending_order: 'Awaiting customer order', converted: 'Converted to order', expired: 'Expired' }
+};
+function quoteOptions(items) {
+  return items.map(([id,label]) => `<option value="${escape(id)}">${escape(label)}</option>`).join('');
+}
+function updateQuoteFields() {
+  invalidatePreview();
+  const request = $('simTable').value === 'quote_requests';
+  const direct = !request && $('quoteOrigin').value === 'sales_agent';
+  for (const [id, show] of Object.entries({ quoteOrigin: !request, quoteAgent: direct, quoteCart: request && $('simSystem').value === 'ecommerce', quoteRequest: !request && !direct })) {
+    $(id).disabled = !show;
+    $(id).parentElement.hidden = !show;
+  }
+  $('pricingNote').hidden = direct || $('simSystem').value === 'cpq';
+  const matches = (state.links || []).filter(r => r.data.customerId === $('quoteCustomer').value && r.data.status !== 'rejected');
+  $('quoteRequest').innerHTML = quoteOptions([['','No linked request'], ...matches.map(r => [r.recordId, r.recordId+' · '+r.data.cartId+' · '+money(r.data.amountCents)])]);
+  if (request && !$('quoteCart').disabled) useLinkedValue();
+}
+function useLinkedValue() {
+  const id = $($('simTable').value === 'quote_requests' ? 'quoteCart' : 'quoteRequest').value;
+  const link = state.links?.find(r => r.recordId === id);
+  if (link) $('simAmount').value = (link.data.amountCents / 100).toFixed(2);
+  invalidatePreview();
+}
+async function loadQuoteFields(request, epoch) {
+  $('previewEvent').disabled = true;
+  try {
+    const cpq = $('simSystem').value === 'cpq';
+    const query = new URLSearchParams({ brandId: $('simBrand').value, systemId: 'ecommerce', table: request ? 'carts' : 'quote_requests' });
+    const [{ customers }, { records }] = await Promise.all([api('/api/customers'), cpq ? { records: [] } : api('/api/source-records?' + query)]);
+    if (epoch !== state.recordsEpoch) return;
+    state.links = records;
+    $('quoteCustomer').innerHTML = quoteOptions(customers.map(c => [c.id, c.name+' · '+c.id]));
+    const carts = records.filter(r => r.data.status === 'active');
+    $('quoteCart').innerHTML = quoteOptions(carts.length ? carts.map(r => [r.recordId, r.recordId+' · '+money(r.data.amountCents)+' · '+r.data.status]) : [['','Create an active cart for this brand first']]);
+    $('quoteFields').disabled = false;
+    updateQuoteFields();
+    syncSimulatorButtons();
+  } catch (error) { if (epoch === state.recordsEpoch) notify(error.message, true); }
+}
+for (const id of ['quoteCustomer','quoteOrigin']) $(id).addEventListener('change', updateQuoteFields);
+for (const id of ['quoteCart','quoteRequest']) $(id).addEventListener('change', useLinkedValue);
+$('quoteAgent').addEventListener('input', invalidatePreview);
+
 async function configureSimulator({ sourceChanged = false, tableChanged = false } = {}) {
   invalidatePreview();
   if (sourceChanged) {
@@ -177,17 +265,37 @@ async function configureSimulator({ sourceChanged = false, tableChanged = false 
     $('simCartId').value = '';
   }
   const op = $('simOp').value;
+  const table = $('simTable').value;
+  if (quoteStatuses[table]) {
+    const options = Object.entries(quoteStatuses[table]);
+    $('simStatus').innerHTML = quoteOptions(op === 'c' ? options.slice(0, table === 'quotes' ? 1 : 2) : options);
+  }
+  $('quoteFields').hidden = !quoteStatuses[table] || op !== 'c';
+  $('quoteFields').disabled = true;
   $('existingRecordLabel').hidden = op === 'c'; $('simExisting').required = op !== 'c'; $('simExisting').disabled = op === 'c';
   $('recordIdLabel').hidden = op !== 'c'; $('simRecordId').disabled = op !== 'c';
   $('recordFields').disabled = op === 'd'; $('deleteNotice').hidden = op !== 'd'; $('linkedCartLabel').hidden = !order;
   $('previewEvent').textContent = op === 'd' ? 'Preview delete event →' : 'Preview CDC event →';
-  if (op !== 'c') await loadSourceRecords(); else { ++state.recordsEpoch; syncSimulatorButtons(); }
+  if (op !== 'c') await loadSourceRecords();
+  else if (quoteStatuses[table]) await loadQuoteFields(table === 'quote_requests', ++state.recordsEpoch);
+  else { ++state.recordsEpoch; syncSimulatorButtons(); }
 }
 function simulatorInput() {
   const input = { systemId: $('simSystem').value, table: $('simTable').value, op: $('simOp').value, brandId: $('simBrand').value };
   const id = (input.op === 'c' ? $('simRecordId').value : $('simExisting').value).trim(); if (id) input.recordId = id;
   if (input.op !== 'd') {
     input.amountCents = Math.round(Number($('simAmount').value) * 100); input.status = $('simStatus').value;
+    if (input.op === 'c' && quoteStatuses[input.table]) {
+      input.customerId = $('quoteCustomer').value;
+      if (input.table === 'quote_requests') {
+        if (input.systemId === 'ecommerce') input.cartId = $('quoteCart').value;
+      }
+      else {
+        input.origin = $('quoteOrigin').value;
+        if (input.origin === 'sales_agent') input.salesAgent = $('quoteAgent').value.trim();
+        else input.requestId = $('quoteRequest').value;
+      }
+    }
     if (input.table === 'orders') input.cartId = $('simCartId').value.trim();
   }
   return input;
